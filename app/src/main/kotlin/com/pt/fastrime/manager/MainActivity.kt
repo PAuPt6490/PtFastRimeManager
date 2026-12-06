@@ -1,13 +1,5 @@
 package com.pt.fastrime.manager
 
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.material3.TextButton
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.layout.height
-import androidx.compose.material3.Snackbar
-import com.pt.fastrime.manager.ui.UNDO_WINDOW_MS
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.widget.Toast
@@ -128,47 +120,8 @@ private fun AppRoot(viewModel: MainViewModel, onRequestShizuku: () -> Unit) {
         }
     }
 
-    // 撤销窗口的倒计时：每次删除（pendingDelete 变化）就从头走一遍，
-    // 与 ViewModel 里那个 5 秒计时器同一个常量，条走完的同时条目落盘。
-    val undoProgress = remember { Animatable(1f) }
-    LaunchedEffect(state.pendingDelete) {
-        if (state.pendingDelete.isEmpty()) {
-            undoProgress.snapTo(1f)
-        } else {
-            undoProgress.snapTo(1f)
-            undoProgress.animateTo(0f, tween(UNDO_WINDOW_MS.toInt(), easing = LinearEasing))
-        }
-    }
-
     Scaffold(
-        snackbarHost = {
-            SnackbarHost(snackbarHostState) { data ->
-                if (state.pendingDelete.isEmpty()) {
-                    Snackbar(snackbarData = data)
-                } else {
-                    // 撤销窗口内自己画一条：进度条塞进 Snackbar 表面里，
-                    // 放到 Snackbar 上下都会被 host 的测量高度裁掉。
-                    Snackbar(
-                        action = {
-                            TextButton(onClick = { data.performAction() }) { Text("撤销") }
-                        },
-                    ) {
-                        Column {
-                            Text(data.visuals.message)
-                            Spacer(Modifier.height(8.dp))
-                            LinearProgressIndicator(
-                                progress = { undoProgress.value },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(3.dp),
-                                color = MaterialTheme.colorScheme.inversePrimary,
-                                trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
-        },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(title = { Text(stringResource(R.string.app_name)) })
         },
