@@ -15,19 +15,20 @@ captures/
 *.iml
 .vscode/
 
-# 构建产物与截图
-build/*.png
+# 鏋勫缓浜х墿涓庢埅鍥?build/*.png
 *.apk
 *.aab
 *.log
 *.png.bak
 
-# 签名文件（私钥，绝不入库）
-keystore/
+# 绛惧悕鏂囦欢锛堢閽ワ紝缁濅笉鍏ュ簱锛?keystore/
 *.keystore
 *.jks
 *.p12
 
-# 系统文件
+# 绯荤粺鏂囦欢
 .DS_Store
 Thumbs.db
+
+# 本地调试产物（截图 / logcat / APK 快照）
+.tmp-rj/

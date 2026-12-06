@@ -35,6 +35,18 @@ class SchemaRepository(
     companion object {
         /** 「设备上已有方案」的虚拟包名：这些记录没有私有副本，只是把目录里的方案收编进清单。 */
         const val DEVICE_GROUP = "@device"
+
+        /** 解压时的中转目录：先按原始路径铺开，判断要不要剥掉包装目录，再平铺到目标目录。 */
+        private const val RAW_DIR = ".unzip-raw"
+
+        /**
+         * 这些顶层目录是 Rime 数据目录的正常组成部分，不是压缩包的包装层。
+         * 只有一个顶层目录、且名字命中这里时，绝不能剥掉。
+         */
+        private val RESERVED_ROOT_DIRS = setOf(
+            "cn_dicts", "en_dicts", "lua", "opencc", "build", "themes",
+            "grammar", "dicts", "poet", "shared",
+        )
     }
 
     /** 一个待安装的方案：本地根目录 + 相对文件列表。 */
@@ -275,7 +287,16 @@ class SchemaRepository(
             dao.insert(entity)
 
             val failed = deployer.installFiles(executor, env, item.localDir, names.toList())
-            if (failed.isEmpty()) installed++ else failures += failed
+            if (failed.isNotEmpty()) {
+                failures += failed
+            } else if (!deployer.schemeFilesPresent(executor, env.rimeDir, schemaId)) {
+                // 文件写进去了，但根目录下没有 <schemaId>.schema.yaml。
+                // Rime 只扫根目录，这种方案在键盘里根本不出现，下次启动还会被当失效方案剔除，
+                // 所以这里必须报出来，而不是记成「导入成功」。
+                failures += "$schemaId.schema.yaml 没有落到 Rime 目录根下（包内方案可能被放在子目录里）"
+            } else {
+                installed++
+            }
         }
 
         val active = activeSchemaId()
@@ -301,9 +322,18 @@ class SchemaRepository(
      * 解压 zip：按原样完整解出（保留子目录，例如 lua/、cn_dicts/、opencc/），返回相对路径列表。
      * 只排除与 Rime 无关的说明文件（README.md 等）和系统垃圾文件，
      * 其它一律保留——方案里的 lua 脚本、词库、opencc 词表缺一不可。
+     *
+     * 另外要剥掉压缩包的「顶层包装目录」：GitHub 的 Download ZIP 会套一层
+     * `<repo>-<branch>/`，不少手工打包的包也会套一层。原样装进 Rime 目录的话，
+     * 方案会躺在子目录里，而 Rime 只扫根目录，结果就是「导入成功但键盘里没有」，
+     * 下次启动还会被当成失效方案剔除（rime-japanese 这类包就踩这个坑）。
      */
     private fun unzip(bytes: ByteArray, target: File): List<String> {
-        val result = mutableListOf<String>()
+        val stage = File(target, RAW_DIR)
+        stage.deleteRecursively()
+        stage.mkdirs()
+
+        val names = mutableListOf<String>()
         ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
@@ -313,13 +343,44 @@ class SchemaRepository(
                 if (baseName.startsWith(".") || baseName.equals("README.md", true) ||
                     baseName.equals("readme.txt", true)
                 ) continue
-                val out = File(target, name)
+                val out = File(stage, name)
                 out.parentFile?.mkdirs()
                 out.outputStream().use { output -> zip.copyTo(output) }
-                result += name
+                names += name
             }
         }
+
+        val wrapper = commonWrapperDir(names)
+        val result = mutableListOf<String>()
+        for (name in names) {
+            val flat = if (wrapper.isNullOrEmpty()) name else name.removePrefix("$wrapper/")
+            if (flat.isBlank()) continue
+            val src = File(stage, name)
+            val dst = File(target, flat)
+            dst.parentFile?.mkdirs()
+            src.copyTo(dst, overwrite = true)
+            result += flat
+        }
+        stage.deleteRecursively()
         return result
+    }
+
+    /**
+     * 判断所有条目是不是都被**同一个顶层目录**包着（例如 GitHub 压缩包的 `repo-master/`）。
+     * 只有「确实只剩一层包装」时才返回那个目录名；`cn_dicts/`、`lua/` 这类
+     * 真正要保留的 Rime 子目录一律不剥。
+     */
+    private fun commonWrapperDir(names: List<String>): String? {
+        val real = names.filter { it.isNotBlank() }
+        if (real.size < 2) return null
+        val first = real.first().substringBefore('/')
+        // 第一层就出现文件（不是目录）时说明没有包装层
+        if (first.isBlank() || first == real.first()) return null
+        if (!real.all { it.startsWith("$first/") }) return null
+        if (first.lowercase() in RESERVED_ROOT_DIRS) return null
+        // 剥掉之后必须能在根上看到方案文件，否则剥了也没意义
+        if (real.none { it.removePrefix("$first/").endsWith(".schema.yaml", ignoreCase = true) }) return null
+        return first
     }
 
     suspend fun setEnabled(
@@ -397,30 +458,45 @@ class SchemaRepository(
     suspend fun delete(
         executor: PrivilegedExecutor,
         schemaId: String,
+    ): ImportResult = deleteAll(executor, listOf(schemaId))
+
+    /**
+     * 批量删除（整组/整个分类一起删）。
+     *
+     * 与逐条删除的区别只在「收尾」：文件、记录一次性删完，最后只重写一次配置、
+     * 只清一次编译产物，避免删 15 个方案就重启 15 次部署。
+     *
+     * 只删「本应用装进去的」文件；设备上已有的方案（localDir 为空）文件属于输入法自己，
+     * 这里只从清单/schema_list 里摘掉，绝不 rm 源文件。
+     */
+    suspend fun deleteAll(
+        executor: PrivilegedExecutor,
+        schemaIds: List<String>,
     ): ImportResult = withContext(Dispatchers.IO) {
+        if (schemaIds.isEmpty()) return@withContext ImportResult(false, "没有要删除的方案")
         val env = currentEnvironment(executor)
-        val entity = dao.findBySchemaIdForIme(schemaId, env?.packageName ?: "")
-            ?: return@withContext ImportResult(false, "方案不存在")
+        val imePkg = env?.packageName ?: ""
+        val targets = schemaIds.mapNotNull { dao.findBySchemaIdForIme(it, imePkg) }
+        if (targets.isEmpty()) return@withContext ImportResult(false, "方案不存在")
 
-        // zip 导入的方案共享同一批词库文件：只删一个方案会把其它方案的词库一起删掉，
-        // 所以这里按包整体删除（单文件导入时 packageName 为空，只会影响自身）。
-        val targets = entity.packageName.takeIf { it.isNotBlank() }
-            ?.let { dao.findByPackageForIme(it, env?.packageName ?: "") }
-            ?.takeIf { it.isNotEmpty() }
-            ?: listOf(entity)
-
-        val names = targets
+        val ownedNames = targets
+            .filter { it.localDir.isNotBlank() }
             .flatMap { it.fileNames.split('|') }
             .filter { it.isNotBlank() }
-            .distinct()
+            .toSet()
+        val deviceNames = targets
+            .filter { it.localDir.isBlank() }
+            .flatMap { it.fileNames.split('|') }
+            .filter { it.isNotBlank() }
+            .toSet()
+        val names = ownedNames - deviceNames
 
-        if (env != null) deployer.removeFiles(executor, env, names)
+        if (env != null && names.isNotEmpty()) deployer.removeFiles(executor, env, names.toList())
         // localDir 为空的是「设备上已有方案」，没有私有副本可删，别把空路径当目录递归删掉
         targets.forEach { if (it.localDir.isNotBlank()) File(it.localDir).deleteRecursively() }
         targets.forEach { dao.deleteBySchemaId(it.schemaId) }
 
         val removedIds = targets.map { it.schemaId }
-        val imePkg = env?.packageName ?: entity.imePackage
         if (activeSchemaId() in removedIds) {
             settings.setActiveSchemaId(dao.getAllForIme(imePkg).firstOrNull()?.schemaId)
         }
@@ -432,9 +508,9 @@ class SchemaRepository(
         }
 
         val message = if (targets.size > 1) {
-            "已删除方案包 ${entity.packageName}（含 ${targets.size} 个方案：${targets.joinToString { it.displayName }}）"
+            "已删除 ${targets.size} 个方案：${targets.joinToString { it.displayName }}"
         } else {
-            "已删除方案 ${entity.displayName}"
+            "已删除方案 ${targets.first().displayName}"
         }
         ImportResult(true, message)
     }
@@ -575,35 +651,37 @@ class SchemaRepository(
                     enabled = true,
                     packageName = DEVICE_GROUP,
                     imePackage = env.packageName,
+                    groupName = text?.let { parseGroupName(it, id) }.orEmpty(),
                 ),
             )
             adopted += name
         }
+
+        // 老记录的归类是空的：顺手补一次，免得升级后所有方案都堆在「其他」里。
+        for (entity in dao.getAllForIme(env.packageName)) {
+            if (entity.packageName != DEVICE_GROUP || entity.groupName.isNotBlank()) continue
+            val text = executor.readText("${env.rimeDir}/${entity.schemaId}.schema.yaml") ?: continue
+            val group = parseGroupName(text, entity.schemaId)
+            if (group.isNotBlank()) {
+                dao.backfillGroup(entity.schemaId, env.packageName, group)
+            }
+        }
+
         ImportResult(true, "已收录 ${adopted.size} 个设备上已有的方案：${adopted.joinToString()}")
     }
 
     /**
-     * 启动时的一次静默对齐（不弹窗、不重启输入法）：
-     * 收编目录里新出现的方案 → 剔除清单里已经消失的方案 → 按最终清单重写配置。
-     * 如果确实剔除了记录，顺手丢掉编译产物，避免键盘选单里留下已经删掉的条目。
+     * 按当前数据库的清单重写一次配置（不扫目录、不重启输入法）。
+     *
+     * 启动时**不调用**它：冷启动只做识别，配置只在导入 / 启停 / 删除 / 刷新这些
+     * 显式动作里改，否则每次打开应用都要跑一遍 su 并重写 default.custom.yaml。
      */
-    suspend fun syncOnLaunch(executor: PrivilegedExecutor): ImportResult = withContext(Dispatchers.IO) {
+    suspend fun deployCurrent(executor: PrivilegedExecutor): ImportResult = withContext(Dispatchers.IO) {
         val env = currentEnvironment(executor) ?: return@withContext ImportResult(false, "未找到 Rime 数据目录")
-        val adopted = scanInstalled(executor)
-        val removed = pruneInternal(executor, env)
         val all = dao.getAllForIme(env.packageName)
         val changed = deployer.deploy(executor, env, all, activeSchemaId())
-        // 只要写出来的方案列表和之前不一样，就丢掉编译产物里的列表快照，
-        // 让键盘下次启动按新配置重建，避免选单比配置慢一拍。
-        if (changed || removed.isNotEmpty()) deployer.invalidateCompiled(executor, env, removed)
-        ImportResult(
-            true,
-            buildString {
-                if (adopted.message.startsWith("已收录")) append(adopted.message).append("；")
-                if (removed.isNotEmpty()) append("已剔除失效方案：${removed.joinToString()}；")
-                append("已按 ${all.size} 个方案重写配置")
-            },
-        )
+        if (changed) deployer.invalidateCompiled(executor, env, emptyList())
+        ImportResult(true, "已按 ${all.size} 个方案重写配置")
     }
 
     /**
@@ -670,5 +748,23 @@ class SchemaRepository(
             .trim()
             .trim('"', '\'')
             .takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * 给设备上已有的方案猜一个「族」：优先用方案引用的词库名
+     * （`dictionary:` / `vocabulary:` 里的 xxx.dict.yaml），一族通常就是一套输入方案，
+     * 例如 luna_pinyin 一族含明月拼音、简体、繁体、流畅、全拼。
+     *
+     * 没有词库声明时退回 schema id 的第一段（hokchew_roma → hokchew）；
+     * 再不行返回空串，界面把这类归到「其他」。
+     */
+    private fun parseGroupName(text: String, schemaId: String): String {
+        val dict = Regex("(?m)^\\s*(?:dictionary|vocabulary):\\s*([A-Za-z0-9_.\\-]+)\\.dict\\.yaml\\s*$")
+            .find(text)
+            ?.groupValues
+            ?.getOrNull(1)
+        if (!dict.isNullOrBlank()) return dict
+        val prefix = schemaId.substringBefore('_')
+        return if (prefix.isNotBlank() && prefix != schemaId) prefix else ""
     }
 }

@@ -19,10 +19,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+/** 删除后的撤销窗口（毫秒）。 */
+private const val UNDO_WINDOW_MS = 5_000L
 
 enum class AppTab { SCHEMAS, MARKET }
 
@@ -39,6 +44,14 @@ data class UiState(
     val imeRimeDirs: Map<String, String> = emptyMap(),
     val busy: Boolean = false,
     val message: String? = null,
+    /**
+     * 刚删除、还在撤销窗口里的方案。
+     * 删除是不可逆的（会 rm 掉装进 Rime 目录的文件），所以先只从界面隐藏，
+     * 5 秒内可以反悔；时间到才真正落盘。
+     */
+    val pendingDelete: List<SchemaEntity> = emptyList(),
+    /** 撤销窗口内暂时从界面隐藏的方案 id */
+    val hiddenSchemaIds: Set<String> = emptySet(),
     val tab: AppTab = AppTab.SCHEMAS,
     /** 文件浏览器是否打开（打开时盖在界面上方） */
     val browserOpen: Boolean = false,
@@ -149,16 +162,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val env = repository.currentEnvironment(executor, targets, probes)
             android.util.Log.d("PtFastRime", "detectEnvironment: env=$env")
             _ui.update { it.copy(rimeEnv = env, selectedIme = env?.packageName ?: it.selectedIme) }
-            // 顺手把设备上已有、但清单里没有的方案收编进来，
-            // 且每次都按最终清单重写一遍配置，保证键盘选单与应用里看到的一致。
-            if (env != null) {
-                val r = try {
-                    repository.syncOnLaunch(executor)
-                } catch (e: Exception) {
-                    ImportResult(false, "扫描失败：${e.message}")
-                }
-                android.util.Log.d("PtFastRime", "syncOnLaunch: ${r.success} ${r.message}")
-            }
+            // 启动只做「识别」，不动配置：扫描目录、收编方案、重写 default.custom.yaml
+            // 都改成显式动作（导入、刷新按钮），否则每次冷启动都要跑一遍 su + 重写配置。
         }
     }
 
@@ -285,12 +290,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun delete(schemaId: String) {
+    private var deleteJob: Job? = null
+
+    /** 删除一条方案（5 秒内可撤销）。 */
+    fun delete(schemaId: String) = requestDelete(listOf(schemaId))
+
+    /** 删除一个分类/整组方案（删完 5 秒内可整组撤销）。 */
+    fun deleteGroup(schemaIds: List<String>) = requestDelete(schemaIds)
+
+    /**
+     * 删除：先在界面隐藏并开 5 秒撤销窗口，时间到才真正删文件、改配置。
+     * 撤销窗口期间再删别的，会把上一批立刻落盘，保证同一时刻只有一批可撤销的条目。
+     */
+    private fun requestDelete(schemaIds: List<String>) {
+        manager.currentExecutor ?: return
+        val entities = _ui.value.schemas.filter { it.schemaId in schemaIds }
+        if (entities.isEmpty()) return
+        if (_ui.value.pendingDelete.isNotEmpty()) commitPendingDelete()
+        val ids = entities.map { it.schemaId }.toSet()
+        _ui.update {
+            it.copy(
+                pendingDelete = entities,
+                hiddenSchemaIds = it.hiddenSchemaIds + ids,
+                message = if (entities.size == 1) {
+                    "已删除「${entities.first().displayName}」，5 秒内可撤销"
+                } else {
+                    "已删除 ${entities.size} 个方案，5 秒内可撤销"
+                },
+            )
+        }
+        deleteJob?.cancel()
+        deleteJob = viewModelScope.launch {
+            delay(UNDO_WINDOW_MS)
+            commitPendingDelete()
+        }
+    }
+
+    /** 撤销刚才的删除：条目原样回到列表，什么都不落盘。 */
+    fun undoDelete() {
+        deleteJob?.cancel()
+        deleteJob = null
+        val entities = _ui.value.pendingDelete
+        if (entities.isEmpty()) return
+        val ids = entities.map { it.schemaId }.toSet()
+        _ui.update {
+            it.copy(
+                pendingDelete = emptyList(),
+                hiddenSchemaIds = it.hiddenSchemaIds - ids,
+                message = if (entities.size == 1) {
+                    "已撤销删除：「${entities.first().displayName}」"
+                } else {
+                    "已撤销删除：${entities.size} 个方案"
+                },
+            )
+        }
+    }
+
+    private fun commitPendingDelete() {
+        deleteJob = null
+        val entities = _ui.value.pendingDelete
+        if (entities.isEmpty()) return
         val executor = manager.currentExecutor ?: return
+        val ids = entities.map { it.schemaId }
+        _ui.update { it.copy(pendingDelete = emptyList()) }
         viewModelScope.launch {
             _ui.update { it.copy(busy = true) }
-            val result = repository.delete(executor, schemaId)
-            _ui.update { it.copy(busy = false, message = result.message) }
+            val result = repository.deleteAll(executor, ids)
+            _ui.update {
+                it.copy(
+                    busy = false,
+                    hiddenSchemaIds = it.hiddenSchemaIds - ids.toSet(),
+                    message = result.message,
+                )
+            }
         }
     }
 

@@ -24,6 +24,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -107,7 +108,14 @@ private fun AppRoot(viewModel: MainViewModel, onRequestShizuku: () -> Unit) {
 
     LaunchedEffect(state.message) {
         state.message?.let {
-            snackbarHostState.showSnackbar(it, duration = SnackbarDuration.Long)
+            // 删除后带「撤销」按钮：5 秒撤销窗口由 ViewModel 计时，这里只负责给按钮，
+            // 时间一到 ViewModel 会把 pendingDelete 清掉并真的落盘。
+            val result = snackbarHostState.showSnackbar(
+                message = it,
+                actionLabel = if (state.pendingDelete.isNotEmpty()) "撤销" else null,
+                duration = if (state.pendingDelete.isNotEmpty()) SnackbarDuration.Long else SnackbarDuration.Short,
+            )
+            if (result == SnackbarResult.ActionPerformed) viewModel.undoDelete()
             viewModel.consumeMessage()
         }
     }
@@ -158,6 +166,7 @@ private fun AppRoot(viewModel: MainViewModel, onRequestShizuku: () -> Unit) {
                         onActivate = { viewModel.activate(it) },
                         onToggle = { schema, enabled -> viewModel.setEnabled(schema.schemaId, enabled) },
                         onDelete = { viewModel.delete(it) },
+                        onDeleteGroup = { viewModel.deleteGroup(it) },
                         onRestart = { viewModel.restartIme() },
                         onRestoreIme = { viewModel.restoreIme() },
                         onRestoreDefault = { viewModel.restoreDefaultList() },

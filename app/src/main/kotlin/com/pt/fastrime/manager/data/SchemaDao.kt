@@ -52,6 +52,13 @@ interface SchemaDao {
     @Query("UPDATE schemas SET imePackage = :imePackage WHERE imePackage = ''")
     suspend fun backfillIme(imePackage: String)
 
+    /** 扫描时按方案引用的词库回填归类名（只补空值，不覆盖已有归类）。 */
+    @Query(
+        "UPDATE schemas SET groupName = :groupName " +
+            "WHERE schemaId = :schemaId AND imePackage = :imePackage AND groupName = ''",
+    )
+    suspend fun backfillGroup(schemaId: String, imePackage: String, groupName: String)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: SchemaEntity): Long
 

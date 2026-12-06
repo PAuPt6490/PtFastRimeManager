@@ -39,4 +39,13 @@ data class SchemaEntity(
      * 否则切换目标输入法时会把另一家的方案当成「失效记录」删掉。
      */
     val imePackage: String = "",
+    /**
+     * 方案族名，仅用于界面归类。
+     *
+     * 设备上已有的方案都归在「设备上已有的散装方案」这一个池子里，数量一多就分不清谁是谁；
+     * 这里记下它的「族」——优先取方案引用的词库名（dictionary/vocabulary，去掉 .dict.yaml），
+     * 一族通常就是一套输入方案（例如 luna_pinyin 一族含明月、简繁、流畅、全拼）。
+     * 分不出族的留空，界面归到「其他」。
+     */
+    val groupName: String = "",
 )

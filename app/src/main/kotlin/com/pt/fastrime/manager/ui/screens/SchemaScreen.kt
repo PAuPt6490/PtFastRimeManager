@@ -71,6 +71,8 @@ fun SchemaScreen(
     onActivate: (String) -> Unit,
     onToggle: (SchemaEntity, Boolean) -> Unit,
     onDelete: (String) -> Unit,
+    /** 整组/整个分类删除 */
+    onDeleteGroup: (List<String>) -> Unit,
     onRestart: () -> Unit,
     onRestoreIme: () -> Unit,
     onRestoreDefault: () -> Unit,
@@ -80,7 +82,9 @@ fun SchemaScreen(
     val blocked = privilege !is PrivilegeState.Root && privilege !is PrivilegeState.Shizuku
 
     // 分组：包名非空的是方案包，包名为空的是单独导入的散装方案（排在最后）
-    val groups = remember(state.schemas) { buildGroups(state.schemas) }
+    // 撤销窗口内的方案先不显示（数据库里还在，5 秒后才真删）
+    val visible = state.schemas.filterNot { it.schemaId in state.hiddenSchemaIds }
+    val groups = remember(visible) { buildGroups(visible) }
     // 展开状态：默认展开第一个包（通常是刚导入的那个），其余收起。
     // 放在 LazyColumn 外面是因为 remember 只能在 composable 上下文里调用。
     val expanded = remember(groups.map { it.name }) {
@@ -121,16 +125,14 @@ fun SchemaScreen(
             }
         }
 
-        if (state.schemas.isEmpty()) {
+        if (visible.isEmpty()) {
             item { EmptyState(onImport) }
         } else {
-            val packageCount = groups.count { it.isPackage }
+            val groupCount = groups.count { it.isPackage }
             item {
                 Text(
-                    text = buildString {
-                        if (packageCount > 0) append("已导入 $packageCount 个方案包、")
-                        append("${state.schemas.size} 个方案（激活方案排在首位）")
-                    },
+                    // 组数把「设备上已有方案」的分类也算进去，所以不再叫「方案包」
+                    text = "共 ${visible.size} 个方案，$groupCount 组（激活方案排在首位）",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -146,6 +148,7 @@ fun SchemaScreen(
                         onActivate = onActivate,
                         onToggle = onToggle,
                         onDelete = onDelete,
+                        onDeleteGroup = onDeleteGroup,
                     )
                 }
             }
@@ -165,26 +168,54 @@ private data class SchemaGroup(
     val name: String,
     val displayName: String,
     val isPackage: Boolean,
+    /** 来自「设备上已有的方案」（不是本应用导入的），这类绝不能整包删 */
+    val isDevice: Boolean,
     val schemas: List<SchemaEntity>,
 )
 
+/** 分不出族、或者一族只有一条的设备方案，统一归到这里。 */
+private const val OTHER_GROUP = "其他"
+
+/**
+ * 分组规则：
+ * 1. 本应用导入过的方案包：一个 zip 一组，标题是包名；
+ * 2. 设备上已有的方案：按「族」自动归类（族名由词库名推出来，见 SchemaRepository.parseGroupName），
+ *    一族一组，标题是族名 + 方案数；分不出族或只有一条的，全部归到「其他」。
+ *
+ * 设备方案一律不提供整包删除——文件属于输入法自己，删记录只该把它从选单里摘掉。
+ */
 private fun buildGroups(schemas: List<SchemaEntity>): List<SchemaGroup> {
-    val named = schemas
-        .filter { it.packageName.isNotBlank() }
+    val packages = schemas
+        .filter { it.packageName.isNotBlank() && it.packageName != SchemaRepository.DEVICE_GROUP }
         .groupBy { it.packageName }
         .toSortedMap()
-        .map { (pkg, list) ->
-            // 「设备上已有方案」是个虚拟包名，展示成中文标题更好懂
-            val title = if (pkg == SchemaRepository.DEVICE_GROUP) "Rime 自带的散装方案" else pkg
-            SchemaGroup(pkg, title, true, list.sortedBy { it.displayName })
-        }
+        .map { (pkg, list) -> SchemaGroup(pkg, pkg, true, false, list.sortedBy { it.displayName }) }
+
+    val device = schemas.filter { it.packageName == SchemaRepository.DEVICE_GROUP }
+    val byFamily = device.groupBy { it.groupName }
+    val families = byFamily
+        .filter { (family, list) -> family.isNotBlank() && list.size > 1 }
+        .toSortedMap()
+    val loose = byFamily
+        .filter { (family, list) -> family.isBlank() || list.size <= 1 }
+        .values
+        .flatten()
+
+    val deviceGroups = families.map { (family, list) ->
+        SchemaGroup("device:$family", "$family（${list.size} 个方案）", true, true, list.sortedBy { it.displayName })
+    } + listOfNotNull(
+        loose.takeIf { it.isNotEmpty() }?.let { list ->
+            SchemaGroup("device:$OTHER_GROUP", "$OTHER_GROUP（${list.size} 个方案）", true, true, list.sortedBy { it.displayName })
+        },
+    )
+
     val singles = schemas.filter { it.packageName.isBlank() }
     val singlesGroup = if (singles.isEmpty()) {
         emptyList()
     } else {
-        listOf(SchemaGroup("", "单独导入的方案", false, singles.sortedBy { it.displayName }))
+        listOf(SchemaGroup("", "单独导入的方案", false, false, singles.sortedBy { it.displayName }))
     }
-    return named + singlesGroup
+    return packages + deviceGroups + singlesGroup
 }
 
 @Composable
@@ -196,8 +227,8 @@ private fun SchemaGroupCard(
     onActivate: (String) -> Unit,
     onToggle: (SchemaEntity, Boolean) -> Unit,
     onDelete: (String) -> Unit,
+    onDeleteGroup: (List<String>) -> Unit,
 ) {
-    var confirmDelete by remember { mutableStateOf(false) }
     val activeHere = group.schemas.firstOrNull { it.schemaId == activeSchemaId }
     val enabledCount = group.schemas.count { it.enabled }
 
@@ -228,20 +259,17 @@ private fun SchemaGroupCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    if (group.name == SchemaRepository.DEVICE_GROUP) {
+                    if (group.isDevice) {
                         Text(
-                            "散装方案（未打包），直接来自 Rime 数据目录，可单独启停或删除",
+                            "设备上已有的方案，按词库自动归类；可单独启停，删除只会从选单里摘掉，不动输入法的源文件",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
                         )
                     }
                 }
-                if (group.isPackage && group.name != SchemaRepository.DEVICE_GROUP) {
-                    // 整包删除：包内方案共享词库，拆开删会连累其它方案。
-                    // 「散装方案」例外——它们互相独立，逐条删除（见下面的 SchemaRow）。
-                    IconButton(onClick = { confirmDelete = true }) {
-                        Icon(Icons.Filled.DeleteOutline, contentDescription = "删除方案包")
-                    }
+                // 整组删除：组内方案一次性删掉，5 秒内可从底部提示条里撤销
+                IconButton(onClick = { onDeleteGroup(group.schemas.map { it.schemaId }) }) {
+                    Icon(Icons.Filled.DeleteOutline, contentDescription = "删除「${group.displayName}」")
                 }
                 IconButton(onClick = onToggleExpand) {
                     Icon(
@@ -261,36 +289,12 @@ private fun SchemaGroupCard(
                         showPackageTag = false,
                         onActivate = { onActivate(schema.schemaId) },
                         onToggle = { onToggle(schema, it) },
-                        // 方案包内共用词库，删除统一在组头；散装方案彼此独立，允许逐条删
-                        onDelete = if (group.isPackage && group.name != SchemaRepository.DEVICE_GROUP) {
-                            null
-                        } else {
-                            ({ onDelete(schema.schemaId) })
-                        },
+                        // 每条都能单独删；删完 5 秒内可撤销
+                        onDelete = { onDelete(schema.schemaId) },
                     )
                 }
             }
         }
-    }
-
-    if (confirmDelete) {
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text("删除方案包 ${group.displayName}？") },
-            text = {
-                Text(
-                    "包内含 ${group.schemas.size} 个方案：${group.schemas.joinToString { it.displayName }}。" +
-                        "包内方案共享词库文件，会整体删除；应用私有副本和已装到目标输入法目录的文件一起清理，操作不可撤销。",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmDelete = false
-                    group.schemas.firstOrNull()?.let { onDelete(it.schemaId) }
-                }) { Text("删除") }
-            },
-            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } },
-        )
     }
 }
 
@@ -301,9 +305,8 @@ private fun SchemaRow(
     showPackageTag: Boolean,
     onActivate: () -> Unit,
     onToggle: (Boolean) -> Unit,
-    onDelete: (() -> Unit)?,
+    onDelete: () -> Unit,
 ) {
-    var confirmDelete by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -334,27 +337,14 @@ private fun SchemaRow(
                 }
             }
             Switch(checked = schema.enabled, onCheckedChange = onToggle)
-            if (onDelete != null) {
-                IconButton(onClick = { confirmDelete = true }) {
-                    Icon(Icons.Filled.DeleteOutline, contentDescription = "删除方案")
-                }
+            // 直接删：误删可以在底部提示条里 5 秒内撤销，不再弹确认框
+            IconButton(onClick = onDelete) {
+                Icon(Icons.Filled.DeleteOutline, contentDescription = "删除方案")
             }
         }
         if (active) {
             AssistChip(onClick = onActivate, label = { Text("当前激活") })
         }
-    }
-
-    if (confirmDelete && onDelete != null) {
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text("删除 ${schema.displayName}？") },
-            text = { Text("会同时删除应用私有副本和已安装到目标输入法目录中的文件，操作不可撤销。") },
-            confirmButton = {
-                TextButton(onClick = { confirmDelete = false; onDelete() }) { Text("删除") }
-            },
-            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } },
-        )
     }
 }
 
