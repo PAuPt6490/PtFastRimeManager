@@ -115,8 +115,11 @@ private fun AppRoot(viewModel: MainViewModel, onRequestShizuku: () -> Unit) {
                 actionLabel = if (state.pendingDelete.isNotEmpty()) "撤销" else null,
                 duration = if (state.pendingDelete.isNotEmpty()) SnackbarDuration.Long else SnackbarDuration.Short,
             )
-            if (result == SnackbarResult.ActionPerformed) viewModel.undoDelete()
+            // 先吃掉这条消息，再执行撤销：undoDelete() 会把新消息（「已撤销删除…」）
+            // 写进 state.message，顺序反了的话它会被这句 consumeMessage() 一起清掉，
+            // 用户点了撤销却什么反馈都看不到。
             viewModel.consumeMessage()
+            if (result == SnackbarResult.ActionPerformed) viewModel.undoDelete()
         }
     }
 
