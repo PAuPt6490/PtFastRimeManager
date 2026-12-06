@@ -27,7 +27,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /** 删除后的撤销窗口（毫秒）。 */
-private const val UNDO_WINDOW_MS = 5_000L
+/** 删除后的撤销窗口：界面上的倒计时进度条也按这个时长走，改这里两边同时生效。 */
+internal const val UNDO_WINDOW_MS = 5_000L
 
 enum class AppTab { SCHEMAS, MARKET }
 
